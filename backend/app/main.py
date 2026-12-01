@@ -1,25 +1,33 @@
-import hashlib
+import csv
+import io
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, Query, Request, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import Base, engine, get_db
 from app.models import Lead
-from app.schemas import EnrichmentResult, ExtractedLead, IngestResponse, LeadDetail
-from app.services.enrichment import enrich_lead
-from app.services.llm_extractor import extract_lead_with_llm
-from app.services.triage import compute_triage_status
+from app.schemas import (
+    CsvUploadResponse,
+    EnrichmentResult,
+    ExtractedLead,
+    IngestResponse,
+    LeadDetail,
+    LeadUpdateRequest,
+    WebhookSettingPayload,
+)
+from app.services.pipeline import parse_and_validate_csv, process_csv_batch, process_single_lead
+from app.services.webhook import deliver_webhook, get_webhook_url, set_webhook_url, validate_webhook_url
 
 settings = get_settings()
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
     title="Messy Lead Intake & Triage Pipeline",
-    version="0.1.0",
+    version="0.2.0",
     description="Open-access API for ingesting, extracting, enriching, and triaging B2B leads.",
 )
 
@@ -33,9 +41,25 @@ app.add_middleware(
 )
 
 
-def _compute_content_hash(raw_text: str) -> str:
-    normalized = " ".join(raw_text.strip().lower().split())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+def _to_lead_detail(row: Lead) -> LeadDetail:
+    return LeadDetail(
+        lead_id=row.lead_id,
+        source=row.source,
+        external_id=row.external_id,
+        raw_text=row.raw_text,
+        status=row.status,
+        routing_reason=row.routing_reason,
+        extracted=ExtractedLead.model_validate(row.extracted),
+        enrichment=EnrichmentResult.model_validate(row.enrichment),
+        pipeline_errors=row.pipeline_errors or [],
+        webhook_url=row.webhook_url,
+        webhook_status=row.webhook_status,
+        webhook_status_code=row.webhook_status_code,
+        webhook_error=row.webhook_error,
+        webhook_attempts=row.webhook_attempts,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
 
 
 @app.get("/health")
@@ -76,50 +100,27 @@ async def ingest_lead(request: Request, db: Session = Depends(get_db)):
     if external_id is not None and not isinstance(external_id, str):
         external_id = str(external_id)
 
-    content_hash = _compute_content_hash(raw_text)
-    existing = db.query(Lead).filter(Lead.content_hash == content_hash).first()
-    if existing:
-        return IngestResponse(
-            lead_id=existing.lead_id,
-            status=existing.status,
-            extracted=ExtractedLead.model_validate(existing.extracted),
-            enrichment=EnrichmentResult.model_validate(existing.enrichment),
-            routing_reason=f"Duplicate lead detected (matches existing lead {existing.lead_id}).",
-            duplicate_of=existing.lead_id,
-        )
+    return await process_single_lead(raw_text, source, db, external_id=external_id)
 
-    pipeline_errors: list[str] = []
-    extracted, llm_err = await extract_lead_with_llm(raw_text, source)
-    if llm_err:
-        pipeline_errors.append(llm_err)
 
-    enrichment = await enrich_lead(extracted)
-    triage_status, routing_reason = compute_triage_status(
-        extracted, enrichment, llm_failed=(llm_err is not None)
-    )
+@app.post("/api/ingest/csv", response_model=CsvUploadResponse)
+async def ingest_csv(file: UploadFile = File(...)):
+    """Bulk CSV ingestion with header validation, bounded concurrency, and per-row error isolation."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded CSV file is empty.")
 
-    lead = Lead(
-        source=source,
-        external_id=external_id,
-        raw_text=raw_text,
-        content_hash=content_hash,
-        status=triage_status,
-        routing_reason=routing_reason,
-        extracted=extracted.model_dump(),
-        enrichment=enrichment.model_dump(),
-        pipeline_errors=pipeline_errors,
-    )
-    db.add(lead)
-    db.commit()
-    db.refresh(lead)
+    try:
+        rows = parse_and_validate_csv(content)
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CSV file must be UTF-8 encoded.")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    return IngestResponse(
-        lead_id=lead.lead_id,
-        status=lead.status,
-        extracted=extracted,
-        enrichment=enrichment,
-        routing_reason=lead.routing_reason,
-    )
+    if not rows:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CSV file contains no data rows.")
+
+    return await process_csv_batch(rows)
 
 
 @app.get("/api/leads", response_model=list[LeadDetail])
@@ -130,25 +131,133 @@ def list_leads(
     query = db.query(Lead).order_by(Lead.created_at.desc())
     if status_filter and status_filter.upper() != "ALL":
         query = query.filter(Lead.status == status_filter.upper())
+    return [_to_lead_detail(r) for r in query.all()]
+
+
+@app.get("/api/leads/export")
+def export_leads_csv(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    db: Session = Depends(get_db),
+):
+    """Export the active filtered lead view as a downloadable CSV."""
+    query = db.query(Lead).order_by(Lead.created_at.desc())
+    if status_filter and status_filter.upper() != "ALL":
+        query = query.filter(Lead.status == status_filter.upper())
     rows = query.all()
-    return [
-        LeadDetail(
-            lead_id=r.lead_id,
-            source=r.source,
-            external_id=r.external_id,
-            raw_text=r.raw_text,
-            status=r.status,
-            routing_reason=r.routing_reason,
-            extracted=ExtractedLead.model_validate(r.extracted),
-            enrichment=EnrichmentResult.model_validate(r.enrichment),
-            pipeline_errors=r.pipeline_errors or [],
-            webhook_url=r.webhook_url,
-            webhook_status=r.webhook_status,
-            webhook_status_code=r.webhook_status_code,
-            webhook_error=r.webhook_error,
-            webhook_attempts=r.webhook_attempts,
-            created_at=r.created_at,
-            updated_at=r.updated_at,
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "lead_id",
+            "source",
+            "external_id",
+            "status",
+            "contact_name",
+            "email",
+            "company_name",
+            "company_domain",
+            "intent",
+            "urgency",
+            "budget",
+            "confidence_score",
+            "domain_valid",
+            "is_free_email",
+            "website_live",
+            "routing_reason",
+            "webhook_status",
+            "created_at",
+        ]
+    )
+    for r in rows:
+        ext = r.extracted or {}
+        enr = r.enrichment or {}
+        writer.writerow(
+            [
+                r.lead_id,
+                r.source,
+                r.external_id or "",
+                r.status,
+                ext.get("contact_name") or "",
+                ext.get("email") or "",
+                ext.get("company_name") or "",
+                ext.get("company_domain") or "",
+                ext.get("intent") or "",
+                ext.get("urgency") or "",
+                ext.get("budget") or "",
+                ext.get("confidence_score", ""),
+                enr.get("domain_valid", ""),
+                enr.get("is_free_email", ""),
+                enr.get("website_live", ""),
+                r.routing_reason,
+                r.webhook_status or "",
+                r.created_at.isoformat() if r.created_at else "",
+            ]
         )
-        for r in rows
-    ]
+
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=leads_export.csv"},
+    )
+
+
+@app.get("/api/leads/{lead_id}", response_model=LeadDetail)
+def get_lead(lead_id: str, db: Session = Depends(get_db)):
+    lead = db.query(Lead).filter(Lead.lead_id == lead_id).first()
+    if not lead:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found.")
+    return _to_lead_detail(lead)
+
+
+@app.patch("/api/leads/{lead_id}", response_model=LeadDetail)
+async def update_lead(lead_id: str, payload: LeadUpdateRequest, db: Session = Depends(get_db)):
+    """Edit extracted fields and/or Approve or Reject a lead from human review."""
+    lead = db.query(Lead).filter(Lead.lead_id == lead_id).first()
+    if not lead:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found.")
+
+    if payload.extracted is not None:
+        lead.extracted = payload.extracted.model_dump()
+
+    if payload.action == "APPROVE":
+        lead.status = "APPROVED"
+        lead.routing_reason = payload.routing_reason or "Manually approved by human reviewer."
+    elif payload.action == "REJECT":
+        lead.status = "REJECTED"
+        lead.routing_reason = payload.routing_reason or "Manually rejected by human reviewer."
+    elif payload.routing_reason:
+        lead.routing_reason = payload.routing_reason
+
+    db.commit()
+    db.refresh(lead)
+
+    if payload.action == "APPROVE":
+        await deliver_webhook(lead, db)
+
+    return _to_lead_detail(lead)
+
+
+@app.post("/api/leads/{lead_id}/retry-webhook", response_model=LeadDetail)
+async def retry_webhook(lead_id: str, db: Session = Depends(get_db)):
+    """Manually retry outbound webhook delivery for a lead."""
+    lead = db.query(Lead).filter(Lead.lead_id == lead_id).first()
+    if not lead:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found.")
+    await deliver_webhook(lead, db)
+    return _to_lead_detail(lead)
+
+
+@app.get("/api/settings/webhook", response_model=WebhookSettingPayload)
+def read_webhook_setting(db: Session = Depends(get_db)):
+    return WebhookSettingPayload(webhook_url=get_webhook_url(db))
+
+
+@app.put("/api/settings/webhook", response_model=WebhookSettingPayload)
+async def update_webhook_setting(payload: WebhookSettingPayload, db: Session = Depends(get_db)):
+    safe, err = await validate_webhook_url(payload.webhook_url)
+    if not safe:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err)
+    saved = set_webhook_url(db, payload.webhook_url)
+    return WebhookSettingPayload(webhook_url=saved)

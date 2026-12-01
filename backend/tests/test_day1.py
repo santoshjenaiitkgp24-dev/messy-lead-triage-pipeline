@@ -93,8 +93,8 @@ def test_ingest_end_to_end_and_deduplication():
     }
 
     with (
-        patch("app.main.extract_lead_with_llm", new=AsyncMock(return_value=(mock_extracted, None))),
-        patch("app.main.enrich_lead", new=AsyncMock(return_value=mock_enrichment)),
+        patch("app.services.pipeline.extract_lead_with_llm", new=AsyncMock(return_value=(mock_extracted, None))),
+        patch("app.services.pipeline.enrich_lead", new=AsyncMock(return_value=mock_enrichment)),
     ):
         r1 = client.post("/api/ingest", json=payload)
         assert r1.status_code == 201
