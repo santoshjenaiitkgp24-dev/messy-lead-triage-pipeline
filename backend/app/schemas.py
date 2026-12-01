@@ -107,3 +107,31 @@ class LeadUpdateRequest(BaseModel):
     extracted: Optional[ExtractedLead] = None
     action: Optional[Literal["APPROVE", "REJECT"]] = None
     routing_reason: Optional[str] = None
+
+
+class CsvRowResult(BaseModel):
+    """Per-row status returned by bulk CSV upload."""
+
+    row_number: int
+    external_id: Optional[str] = None
+    outcome: Literal["PROCESSED", "DUPLICATE", "FAILED"]
+    lead_id: Optional[str] = None
+    status: Optional[LeadStatusType] = None
+    error: Optional[str] = None
+
+
+class CsvUploadResponse(BaseModel):
+    """Summary and per-row breakdown for bulk CSV ingestion."""
+
+    total_rows: int
+    processed_count: int
+    duplicate_count: int
+    failed_count: int
+    results: list[CsvRowResult]
+
+
+class WebhookSettingPayload(BaseModel):
+    """Request/response payload for outbound webhook configuration."""
+
+    webhook_url: str = ""
+
