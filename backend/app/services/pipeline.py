@@ -36,6 +36,8 @@ async def process_single_lead(
     """Run deduplication, LLM extraction, live enrichment, deterministic triage, persistence, and webhook."""
     content_hash = compute_content_hash(raw_text)
     existing = db.query(Lead).filter(Lead.content_hash == content_hash).first()
+    if not existing and external_id:
+        existing = db.query(Lead).filter(Lead.external_id == external_id).first()
     if existing:
         return IngestResponse(
             lead_id=existing.lead_id,

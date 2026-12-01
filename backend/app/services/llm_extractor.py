@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from typing import Optional
@@ -108,14 +109,24 @@ async def extract_lead_with_llm(raw_text: str, source: str) -> tuple[ExtractedLe
         return fallback, f"Missing API key for provider '{provider}'"
 
     last_error: Optional[str] = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             raw_output = await caller()
             parsed_json = json.loads(_strip_json_fences(raw_output))
             validated = ExtractedLead.model_validate(parsed_json)
             return _recompute_missing_fields(validated), None
+        except httpx.HTTPStatusError as exc:
+            last_error = f"Attempt {attempt + 1} failed: HTTP {exc.response.status_code}"
+            if exc.response.status_code == 429 and attempt < 2:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            if exc.response.status_code >= 500 and attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
+                continue
         except Exception as exc:
             last_error = f"Attempt {attempt + 1} failed: {type(exc).__name__}: {exc}"
+            if attempt < 2:
+                await asyncio.sleep(0.5 * (attempt + 1))
 
     fallback = _recompute_missing_fields(
         ExtractedLead(

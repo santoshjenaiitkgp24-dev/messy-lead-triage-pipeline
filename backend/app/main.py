@@ -5,6 +5,7 @@ from typing import Any, Optional
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -67,6 +68,22 @@ def health_check():
     return {"status": "ok"}
 
 
+@app.get("/api/stats")
+def get_stats(db: Session = Depends(get_db)):
+    """Return lead counts grouped by triage status."""
+    rows = db.query(Lead.status, func.count(Lead.lead_id)).group_by(Lead.status).all()
+    counts = {
+        "AUTO_QUALIFIED": 0,
+        "NEEDS_REVIEW": 0,
+        "APPROVED": 0,
+        "REJECTED": 0,
+    }
+    for lead_status, count in rows:
+        counts[lead_status] = count
+    counts["total"] = sum(counts.values())
+    return counts
+
+
 @app.post("/api/ingest", response_model=IngestResponse, status_code=status.HTTP_201_CREATED)
 async def ingest_lead(request: Request, db: Session = Depends(get_db)):
     """Public webhook endpoint to ingest a single messy lead."""
@@ -109,6 +126,8 @@ async def ingest_csv(file: UploadFile = File(...)):
     content = await file.read()
     if not content:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded CSV file is empty.")
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CSV file exceeds 5 MB limit.")
 
     try:
         rows = parse_and_validate_csv(content)

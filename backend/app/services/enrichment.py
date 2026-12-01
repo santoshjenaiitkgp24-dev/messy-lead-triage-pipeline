@@ -84,19 +84,26 @@ async def _check_website(domain: str, timeout: float) -> tuple[bool, Optional[in
     if not safe:
         return False, None, None, err
 
-    url = f"https://{domain}"
-    try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, max_redirects=3) as client:
-            resp = await client.get(url, headers={"User-Agent": "LeadTriageBot/1.0"})
-            title = None
-            content_type = resp.headers.get("content-type", "")
-            if "text/html" in content_type.lower():
-                soup = BeautifulSoup(resp.text[:50_000], "html.parser")
-                if soup.title and soup.title.string:
-                    title = soup.title.string.strip()[:200]
-            return resp.status_code < 400, resp.status_code, title, None
-    except Exception as exc:
-        return False, None, None, f"Website check failed for {url}: {type(exc).__name__}"
+    last_err: Optional[str] = None
+    for scheme in ("https", "http"):
+        url = f"{scheme}://{domain}"
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, max_redirects=3) as client:
+                resp = await client.get(url, headers={"User-Agent": "LeadTriageBot/1.0"})
+                title = None
+                content_type = resp.headers.get("content-type", "")
+                if "text/html" in content_type.lower():
+                    soup = BeautifulSoup(resp.text[:50_000], "html.parser")
+                    if soup.title and soup.title.string:
+                        title = soup.title.string.strip()[:200]
+                return resp.status_code < 400, resp.status_code, title, None
+        except httpx.ConnectError as exc:
+            last_err = f"Website check failed for {url}: {type(exc).__name__}"
+            continue
+        except Exception as exc:
+            return False, None, None, f"Website check failed for {url}: {type(exc).__name__}"
+
+    return False, None, None, last_err
 
 
 async def enrich_lead(extracted: ExtractedLead) -> EnrichmentResult:
