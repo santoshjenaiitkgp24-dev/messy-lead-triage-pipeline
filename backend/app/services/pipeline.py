@@ -108,9 +108,11 @@ def parse_and_validate_csv(content_bytes: bytes) -> list[dict[str, Optional[str]
 
 
 async def process_csv_batch(rows: list[dict[str, Optional[str]]]) -> CsvUploadResponse:
-    """Process CSV rows with bounded concurrency and per-row error isolation."""
+    """Process CSV rows with bounded concurrency, intra-batch dedup, and per-row error isolation."""
     settings = get_settings()
     semaphore = asyncio.Semaphore(settings.csv_concurrency_limit)
+    hash_events: dict[str, asyncio.Event] = {}
+    hash_lead_ids: dict[str, tuple[str, str]] = {}
 
     async def _handle_row(row_num: int, row: dict[str, Optional[str]]) -> CsvRowResult:
         ext_id = row.get("external_id") or None
@@ -125,10 +127,27 @@ async def process_csv_batch(rows: list[dict[str, Optional[str]]]) -> CsvUploadRe
                 error="Missing or empty 'raw_text' in CSV row.",
             )
 
+        content_hash = compute_content_hash(raw_text)
+        if content_hash in hash_events:
+            await hash_events[content_hash].wait()
+            first_id, first_status = hash_lead_ids.get(content_hash, (None, None))
+            if first_id:
+                return CsvRowResult(
+                    row_number=row_num,
+                    external_id=ext_id,
+                    outcome="DUPLICATE",
+                    lead_id=first_id,
+                    status=first_status,
+                )
+
+        event = asyncio.Event()
+        hash_events[content_hash] = event
+
         async with semaphore:
             db = SessionLocal()
             try:
                 res = await process_single_lead(raw_text, source, db, external_id=ext_id)
+                hash_lead_ids[content_hash] = (res.lead_id, res.status)
                 outcome = "DUPLICATE" if res.duplicate_of else "PROCESSED"
                 return CsvRowResult(
                     row_number=row_num,
@@ -145,6 +164,7 @@ async def process_csv_batch(rows: list[dict[str, Optional[str]]]) -> CsvUploadRe
                     error=f"{type(exc).__name__}: {exc}",
                 )
             finally:
+                event.set()
                 db.close()
 
     results = await asyncio.gather(*[_handle_row(idx, r) for idx, r in enumerate(rows, start=1)])

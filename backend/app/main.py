@@ -63,6 +63,16 @@ def _to_lead_detail(row: Lead) -> LeadDetail:
     )
 
 
+@app.get("/")
+def root():
+    return {
+        "service": "Messy Lead Intake & Triage Pipeline API",
+        "status": "ok",
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
