@@ -2,6 +2,9 @@
 
 An open-access, full-stack B2B lead intake, extraction, live verification, and deterministic triage pipeline built with **FastAPI**, **React + Tailwind CSS**, **SQLAlchemy** (SQLite / PostgreSQL), and **Groq / Gemini** LLMs.
 
+- **Live Dashboard:** https://messy-lead-triage-pipeline.vercel.app/
+- **Live API:** https://messy-lead-triage-pipeline.onrender.com
+
 ## Features
 
 - **Multi-Channel Ingestion:**
@@ -22,10 +25,8 @@ An open-access, full-stack B2B lead intake, extraction, live verification, and d
 
 ## Public Webhook `curl` Example
 
-Replace `<LIVE_BACKEND_URL>` with your deployed backend URL (e.g. `https://messy-lead-triage-api.onrender.com`):
-
 ```bash
-curl -X POST "<LIVE_BACKEND_URL>/api/ingest" \
+curl -X POST "https://messy-lead-triage-pipeline.onrender.com/api/ingest" \
   -H "Content-Type: application/json" \
   -d '{
     "source": "email",
